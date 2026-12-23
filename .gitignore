@@ -1,0 +1,13 @@
+/.env*
+/engine/
+/build/
+/target/
+/weights/
+*.basalt
+*.safetensors
+*.gguf
+*.key
+*.pem
+*.log
+__pycache__/
+.DS_Store

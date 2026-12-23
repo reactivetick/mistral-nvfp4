@@ -1,0 +1,326 @@
+--- a/include/basalt/prefill/moe_fp4.hpp
++++ b/include/basalt/prefill/moe_fp4.hpp
+@@ -95,6 +95,8 @@
+     bool gelu = false;
+ };
+ void run(const Product& p, void* stream);
++void mistral_relu(float* h, const unsigned long long* blobs, const int32_t* bounds,
++                  int n, int pairs, int width, size_t tail, float cap, void* stream);
+ /// The 16-byte scale tail at `tail_off` of each of p's n blobs to dst[4 j .. 4 j + 3] (the tail swiglu reads).
+ void gather_tails(const Product& p, size_t tail_off, float* dst, void* stream);
+ 
+--- a/src/prefill/moe_fp4.cu
++++ b/src/prefill/moe_fp4.cu
+@@ -64,7 +64,10 @@
+     const unsigned grid = (unsigned) ((rows + 7) / 8);
+     const cudaStream_t s = (cudaStream_t) stream;
+     if (two) {
+-        if (cols == 1152) quantize_kernel<3, false, true><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
++        if (cols == 768 || cols == 4096) {
++            if (cols == 768) quantize_kernel<2, false, true><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
++            else quantize_kernel<8, false, true><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
++        } else if (cols == 1152) quantize_kernel<3, false, true><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
+         else if (cols == 704) quantize_kernel<2, false, true><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
+         else { basalt::log::error("basalt", "prefill fp4: %lld columns (two terms)", (long long) cols); std::exit(1); }
+     } else if (cols == 2560) quantize_kernel<5, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
+@@ -306,6 +309,29 @@
+     launch_batch<false, false>(dn, dim3((unsigned) (kN / kRowsPerBlock), (unsigned) blocks, 1), s);
+ }
+ 
++// Expert rows are sorted. Apply the up multiplier before the cap, then
++// fold the down multiplier into the activation before row-wise quantization.
++__global__ void m5_activation(float* h, const unsigned long long* blobs, const int32_t* bounds,
++                               int n, int width, size_t tail, float cap) {
++    int row = blockIdx.x, lo = 0, hi = n;
++    while (lo + 1 < hi) {
++        int mid = (lo + hi) / 2;
++        if (bounds[mid] <= row) lo = mid;
++        else hi = mid;
++    }
++    const float* scales = reinterpret_cast<const float*>(blobs[lo] + tail);
++    for (int c = threadIdx.x; c < width; c += blockDim.x) {
++        float& v = h[(size_t)row * width + c];
++        const float a = cap * tanhf(fmaxf(0.f, v * scales[1]) / cap);
++        v = a * a * scales[2];
++    }
++}
++void mistral_relu(float* h, const unsigned long long* blobs, const int32_t* bounds,
++                  int n, int pairs, int width, size_t tail, float cap, void* stream) {
++    m5_activation<<<pairs, 256, 0, (cudaStream_t)stream>>>(h, blobs, bounds, n, width, tail, cap);
++    ck(cudaGetLastError(), "m5_activation");
++}
++
+ void warm() {
+     cudaFuncAttributes a;
+     (void) cudaFuncGetAttributes(&a, rebase_kernel);
+--- a/src/models/mistral5/mistral5.cmake
++++ b/src/models/mistral5/mistral5.cmake
+@@ -14,7 +14,7 @@
+ target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
+   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
+ target_link_libraries(model_mistral5 PUBLIC model tokenizer spec engine_session mistral5_kernels expert_tier tiers session_core kernels
+-  kernels_cpu prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
++  kernels_cpu prefill_fp4 prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
+ 
+ if(BUILD_TESTING)
+   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp)
+--- a/src/models/mistral5/prompt.cpp
++++ b/src/models/mistral5/prompt.cpp
+@@ -12,6 +12,7 @@
+ #include "basalt/kernels/router.hpp"
+ #include "basalt/log.hpp"
+ #include "basalt/prefill/moe_mxfp8.hpp"
++#include "basalt/prefill/moe_fp4.hpp"
+ #include "models/mistral5/experts.hpp"
+ #include "models/mistral5/session_internal.hpp"
+ 
+@@ -27,7 +28,7 @@
+ 
+ constexpr uint64_t kBlasWorkspace = 32ull << 20;
+ 
+-constexpr int kTypeMxfp4 = 39;
++namespace nv = basalt::prefill::fp4;
+ constexpr uint64_t kMiB = 1ull << 20;
+ constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
+ 
+@@ -147,7 +148,9 @@
+     work_layout(w, g, rows, context, nullptr, &sum);
+     sum += mx::act_bytes(R, wide);
+     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
+-    sum += mx::act_bytes(R, LT);
++    sum += R * LT * sizeof(float) + (g.n_expert + 1) * sizeof(int32_t);
++    sum += P * g.n_ff_exp * sizeof(float) + nv::a4_bytes(P, 2 * g.n_ff_exp, g.n_expert);
++    sum += nv::scale_count(P, g.n_expert) * sizeof(float);
+     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
+     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
+     return sum + 32 * kMiB;   // the allocations' granules
+@@ -173,7 +176,11 @@
+     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
+     eb_.xq_h = w_->proj;
+     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
+-    xq_lat_ = a(mx::act_bytes(R, LT));
++    xq_lat_ = a(R * LT * sizeof(float));
++    eb_.tile = (int32_t*) a((g.n_expert + 1) * sizeof(int32_t));
++    eb_.hidden = (float*) a(P * g.n_ff_exp * sizeof(float));
++    eb_.planes = a(nv::a4_bytes(P, 2 * g.n_ff_exp, g.n_expert));
++    eb_.scale = (float*) a(nv::scale_count(P, g.n_expert) * sizeof(float));
+     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
+     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
+     xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
+@@ -240,17 +247,23 @@
+     };
+     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
+     uint64_t own = work_bytes(rows_) + kMargin;
++    // Freeze the decode copies before constructing the prompt's device tables.
++    if (!tier->main_card_homes() && most_off() > 0) {
++        tier->lend_all();
++        tier->settle();
++    }
+     int most = most_off();
+     // the streams of the chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them)
+     uint64_t extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1) * rows_ * pass_row_bytes(g) : 0;
+     for (int round = 0;; ++round) {
+-        const uint64_t need = own + extra + 2 * (uint64_t) most * slot;   // above the tier's floor
++        const uint64_t need = own + extra + (uint64_t) most * slot;   // above the tier's floor
+         size_t free_b = 0, total_b = 0;
+         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+             err = "cannot query free memory for the prompt path";
+             return false;
+         }
+         const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
++        basalt::log::info("basalt mistral5", "NVFP4 prompt: free=%zu MiB need=%zu MiB homes=%lld", (size_t)(free_b>>20), (size_t)(need>>20), (long long)tier->main_card_homes());
+         if (avail >= need) break;
+         // lending takes the deepest slots first, so the staging grows only once the layers with the fewest copies give
+         // some up: each round asks for what the experts off the card need by then
+@@ -286,7 +299,7 @@
+             err = "cannot query free memory for prompt passes";
+             return false;
+         }
+-        const uint64_t need = tier->free_floor() + own + 2 * (uint64_t) most * slot;
++        const uint64_t need = tier->free_floor() + own + (uint64_t) most * slot;
+         const uint64_t spare = free_b > need ? free_b - need : 0;
+         pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (rows_ * pass_row_bytes(g)),
+                                         (uint64_t) ((rows + rows_ - 1) / rows_)});
+@@ -295,7 +308,7 @@
+     cudaError_t status = alloc_all();
+     stage_n_ = most;
+     if (status == cudaSuccess && most > 0) {
+-        const size_t bytes = 2 * (size_t) most * slot + 4096;   // zeroed past the last blob: the products read past it
++        const size_t bytes = (size_t) most * slot + 4096;   // zeroed past the last blob: the products read past it
+         status = cudaMalloc((void**) &staging_, bytes);
+         if (status == cudaSuccess) status = cudaMemsetAsync(staging_, 0, bytes, copy_);
+     }
+@@ -324,8 +337,9 @@
+     if (pass_cap() > 1)
+         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows (the experts off the card copied in once a "
+                           "pass)", pass_cap(), rows_);
+-    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
++    bk::NativeExpertLayout L = bk::native_expert_layout(40, 40, g.n_latent, g.n_ff_exp);
+     bk::native_expert_gateless(L, g.clamp);
++    basalt::log::info("basalt mistral5", "NVFP4 two-term expert prefill, chunk=%d", rows_);
+     ram_.assign((size_t) NL, {});
+     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
+     for (int l = 0; l < NL; ++l) {
+@@ -334,7 +348,7 @@
+             const core::ExpertTier::Source src = tier->locate(l, e);
+             const uint8_t* dev = src.dev;
+             if (!dev) {
+-                dev = staging_ + ((size_t) (l & 1) * stage_n_ + k) * slot;
++                dev = staging_ + ((size_t) k) * slot;
+                 Staged x{k++, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
+                 x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
+                 if (!x.host) {   // a second card's home
+@@ -373,7 +387,7 @@
+ 
+ uint64_t PromptPath::held_bytes() const {
+     if (!began_) return 0;
+-    return work_bytes(rows_) + (staging_ ? 2 * (uint64_t) stage_n_ * m_.stage_slot() + 4096 : 0);
++    return work_bytes(rows_) + (staging_ ? (uint64_t) stage_n_ * m_.stage_slot() + 4096 : 0);
+ }
+ 
+ bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
+@@ -405,7 +419,7 @@
+ }
+ 
+ void PromptPath::issue(int l) {
+-    const int b = l & 1;
++    const int b = 0;
+     const uint64_t slot = m_.stage_slot();
+     cudaStreamWaitEvent(copy_, done_[b], 0);
+     // a layer's second-card homes are all on one card; where it reaches the main card they go card to card (below)
+@@ -483,7 +497,7 @@
+     if (!staging_) return;
+     cudaEventRecord(done_[0], st);   // the chunk before's last reads of the staging come first
+     cudaEventRecord(done_[1], st);
+-    for (int l = 0; l < std::min(2, m_.geo().n_moe); ++l) issue(l);
++    for (int l = 0; l < std::min(1, m_.geo().n_moe); ++l) issue(l);
+ }
+ 
+ // The one-matrix plan of a chunk's `rows` rows (bounds {0, rows} and its GEMM blocks), written when the rows change.
+@@ -573,52 +587,51 @@
+                      int64_t max_pairs, float* out, cudaStream_t st) {
+     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
+     bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, b.exp, st);
+-    mx::plan_blocks(b.bounds, NE, b.blk, st);
+-    mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
+-    up.blobs = up_blobs;
+-    up.w_rows = F;
+-    up.w_cols = LT;
+-    up.n = NE;
+-    up.act = xq_lat;
+-    up.act_rows = lat_rows;
+-    up.bounds = b.bounds;
+-    up.blk_off = b.blk;
+-    up.blocks = mx::max_blocks(max_pairs, NE);
+-    up.ids = b.tok;
+-    up.w_mxfp4 = true;
+-    up.relu2_act = b.xq_h;   // the squared ReLU rounded to MXFP8 in the product's epilogue: H never lands in FP32
+-    up.relu2_rows = max_pairs;
+-    up.relu2_cap = g.clamp;
+-    mx::run(up, st);
+-    mx::Product dn = up;
+-    dn.relu2_act = nullptr;
+-    dn.blobs = dn_blobs;
+-    dn.w_rows = LT;
+-    dn.w_cols = F;
+-    dn.act = b.xq_h;
+-    dn.act_rows = max_pairs;
+-    dn.ids = nullptr;
+-    dn.dst_ids = b.dst;
+-    dn.dst = out;
+-    dn.ld_dst = LT;
+-    mx::run(dn, st);
++    nv::plan_blocks(b.bounds, NE, b.tile, b.blk, st);
++    const int pairs = rows * g.n_used;
++    nv::Product p;
++    p.two = true; // two FP4 terms per activation, including the quantization residual
++    p.n = NE;
++    p.a4 = b.planes;
++    p.gs = b.scale;
++    p.bounds = b.bounds;
++    p.tile_off = b.tile;
++    p.blk_off = b.blk;
++    p.blocks = nv::max_blocks(max_pairs, NE);
++    p.blobs = up_blobs;
++    p.w_rows = F;
++    p.w_cols = LT;
++    p.dst = b.hidden;
++    p.ld_dst = F;
++    nv::quantize((const float*)xq_lat, b.tok, b.bounds, b.tile, NE, b.planes, b.scale, LT, LT, pairs, st, true);
++    nv::run(p, st);
++    const size_t tail = 2ull * F * (LT / 64) * 36;
++    nv::mistral_relu(b.hidden, up_blobs, b.bounds, NE, pairs, F, tail, g.clamp, st);
++    nv::quantize(b.hidden, nullptr, b.bounds, b.tile, NE, b.planes, b.scale, F, F, pairs, st, true);
++    p.blobs = dn_blobs;
++    p.w_rows = LT;
++    p.w_cols = F;
++    p.dst_ids = b.dst;
++    p.dst = out;
++    p.ld_dst = LT;
++    nv::run(p, st);
+ }
+ 
+ void PromptPath::latent(const float* lat, int rows, cudaStream_t st) {
+     const int LT = m_.geo().n_latent;
+-    mx::quantize_tokens(lat, rows, LT, LT, xq_lat_, st);
++    cudaMemcpyAsync(xq_lat_, lat, (size_t)rows * LT * sizeof(float), cudaMemcpyDeviceToDevice, st);
+ }
+ 
+ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+     const Geometry& g = m_.geo();
+     const int NE = g.n_expert;
+-    if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
++    if (staging_) cudaStreamWaitEvent(st, copied_[0], 0);
+     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
+                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
+                     (int64_t) rows * g.n_used, out, st);
+     if (staging_ && !hold_) {   // only the last chunk releases the layer's staging
+-        cudaEventRecord(done_[l & 1], st);
+-        if (l + 2 < g.n_moe) issue(l + 2);
++        cudaEventRecord(done_[0], st);
++        if (l + 1 < g.n_moe) issue(l + 1);
+     }
+ }
+ 
+--- a/src/models/mistral5/prompt.hpp
++++ b/src/models/mistral5/prompt.hpp
+@@ -33,6 +33,9 @@
+ struct ExpertBufs {
+     void* sort_scr = nullptr;
+     int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 3, [n_expert + 1]
++    int32_t* tile = nullptr;
++    float *hidden = nullptr, *scale = nullptr;
++    void* planes = nullptr;
+     void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
+     /// The MXFP8 hidden planes shared with the dense MLP and the mixer's projection.
+     static size_t hidden_bytes(const Geometry& g, int rows);
+@@ -40,7 +43,7 @@
+ 
+ /// The routed experts of `rows` rows' choices ids [rows][n_used] (a negative id: a pair another card computes, left out)
+ /// over the layer's blobs (device tables [n_expert] of the up and down matrices' addresses): the pairs sorted by expert,
+-/// the up product (W4A8) on the rows of xq_lat (MXFP8 planes of lat_rows latent rows, gathered by token) with the
++/// the NVFP4 up product on raw latent rows gathered by token with the
+ /// squared ReLU into H's MXFP8 planes in its epilogue, the down product's FP32 rows to out [pair = row * n_used + slot]
+ /// [n_latent]. The buffers hold max_pairs pairs (rows * n_used at least) and size the products' grids.
+ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
+@@ -50,7 +53,7 @@
+ class PromptPath {
+ public:
+     static constexpr int kMaxChunk = 16384;
+-    static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
++    static constexpr int kHomeChunk = 1024;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
+     static constexpr int kMinChunk = 512;
+ 
+     explicit PromptPath(Mistral5Model& m);
+--- a/src/models/mistral5/session_prompt.cpp
++++ b/src/models/mistral5/session_prompt.cpp
+@@ -115,8 +115,7 @@
+ // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
+ // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
+ int Session::chunk_from() const {
+-    // NVFP4-only experiment. Bulk prefill would interpret the scales as MXFP4.
+-    return 0x7fffffff;
++    return m_.experts()->off_card() ? 320 : 2 * kRows;
+ }
+ 
+ // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle

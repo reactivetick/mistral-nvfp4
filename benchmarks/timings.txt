@@ -1,0 +1,136 @@
+vector 0 grouped rel-L2 0.0046284
+vector 0 mma rel-L2 0.0039122
+vector 1 grouped rel-L2 0.0066088
+vector 1 mma rel-L2 0.0084849
+vector 2 grouped rel-L2 0.0063414
+vector 2 mma rel-L2 0.0093308
+0 resident: grouped 9.01 us, mma 11.46 us
+1 resident: grouped 15.31 us, mma 16.34 us
+4 resident: grouped 28.33 us, mma 22.31 us
+6 resident: grouped 37.22 us, mma 27.04 us
+10 resident: grouped 55.97 us, mma 40.47 us
+pass 0 mode current
+load loaded 13.31 0, 1270
+pass 1 mode candidate
+load loaded 13.69 0, 1270
+pass 2 mode candidate
+load loaded 13.72 0, 1270
+pass 3 mode current
+load loaded 13.68 1, 1270
+12-22 21:34:32 mistral5: single-row NVFP4 MMA enabled
+12-22 21:35:05 basalt mistral5: NVFP4 two-term expert prefill, chunk=1536
+12-22 21:36:03 mistral5: single-row NVFP4 MMA enabled
+12-22 21:36:37 basalt mistral5: warning: prompt path: 3816 MiB short after 0 lends (488 experts a layer off the card)
+12-22 21:36:37 basalt mistral5: warning: no room for prompt buffers and staging, reading in decode windows
+12-22 21:37:39 mistral5: single-row NVFP4 MMA enabled
+12-22 21:38:12 basalt mistral5: warning: prompt path: 3816 MiB short after 0 lends (488 experts a layer off the card)
+12-22 21:38:12 basalt mistral5: warning: no room for prompt buffers and staging, reading in decode windows
+12-22 21:39:15 mistral5: single-row NVFP4 MMA enabled
+12-22 21:39:48 basalt mistral5: NVFP4 two-term expert prefill, chunk=1536
+server-0.log
+[server] warning: 7364 experts on SSD (24.3 GiB) · free 24.3 GiB RAM, or --gpu 0,1 --gpu-mode peer
+[server] loaded   28.7GiB 10.5s  cuda0=4.2GiB ram=24.5GiB
+[server] s1 done  pp=28/0c 2.0s  tg=34 15.4t/s  ttft=2.7s  end=stop  hit=43.2%  pcie=0.0%  ssd=12.4%
+[server] s1 done  pp=35/0c 1.3s  tg=144 26.0t/s  ttft=1.3s  end=stop  hit=59.2%  pcie=0.0%  ssd=4.3%
+[server] s1 done  pp=38/0c 1.3s  tg=363 40.4t/s  ttft=1.5s  end=stop  hit=62.1%  pcie=0.0%  ssd=2.8%
+[server] s1 done  pp=36/0c 2.2s  tg=234 21.9t/s  ttft=2.3s  end=stop  hit=52.2%  pcie=0.0%  ssd=3.3%
+[server] s1 done  pp=1326/0c 16.8s 79t/s  tg=48 11.9t/s  ttft=16.9s  end=stop  hit=9.7%  pcie=0.0%  ssd=13.5%
+[server] s1 done  pp=181/0c 6.9s  tg=55 21.1t/s  ttft=7.4s  end=stop  hit=45.3%  pcie=0.0%  ssd=8.2%
+[server] s1 done  pp=85/0c 4.3s  tg=22 20.7t/s  ttft=4.5s  end=stop  hit=38.2%  pcie=0.0%  ssd=7.6%
+server-1.log
+[server] warning: 7364 experts on SSD (24.3 GiB) · free 24.3 GiB RAM, or --gpu 0,1 --gpu-mode peer
+[server] loaded   28.7GiB 10.8s  cuda0=4.2GiB ram=24.5GiB
+[server] s1 done  pp=28/0c 2.0s  tg=34 15.6t/s  ttft=2.7s  end=stop  hit=43.2%  pcie=0.0%  ssd=12.4%
+[server] s1 done  pp=35/0c 1.3s  tg=144 28.3t/s  ttft=1.3s  end=stop  hit=59.1%  pcie=0.0%  ssd=4.3%
+[server] s1 done  pp=38/0c 1.4s  tg=371 39.3t/s  ttft=1.5s  end=stop  hit=61.4%  pcie=0.0%  ssd=3.0%
+[server] s1 done  pp=36/0c 2.3s  tg=231 21.5t/s  ttft=2.4s  end=stop  hit=54.4%  pcie=0.0%  ssd=3.3%
+[server] s1 done  pp=1326/0c 23.4s 57t/s  tg=47 15.0t/s  ttft=23.8s  end=stop  hit=23.2%  pcie=0.0%  ssd=11.3%
+[server] s1 done  pp=181/0c 6.1s  tg=55 20.9t/s  ttft=6.5s  end=stop  hit=40.4%  pcie=0.0%  ssd=8.1%
+[server] s1 done  pp=85/0c 4.2s  tg=22 21.9t/s  ttft=4.4s  end=stop  hit=41.5%  pcie=0.0%  ssd=7.7%
+server-2.log
+[server] warning: 7364 experts on SSD (24.3 GiB) · free 24.3 GiB RAM, or --gpu 0,1 --gpu-mode peer
+[server] loaded   28.7GiB 10.8s  cuda0=4.2GiB ram=24.5GiB
+[server] s1 done  pp=28/0c 2.0s  tg=34 15.6t/s  ttft=2.7s  end=stop  hit=43.2%  pcie=0.0%  ssd=12.4%
+[server] s1 done  pp=35/0c 1.3s  tg=144 27.4t/s  ttft=1.3s  end=stop  hit=59.0%  pcie=0.0%  ssd=4.3%
+[server] s1 done  pp=38/0c 1.4s  tg=360 41.3t/s  ttft=1.5s  end=stop  hit=61.8%  pcie=0.0%  ssd=2.7%
+[server] s1 done  pp=36/0c 2.3s  tg=234 22.3t/s  ttft=2.4s  end=stop  hit=52.0%  pcie=0.0%  ssd=3.3%
+[server] s1 done  pp=1326/0c 23.1s 57t/s  tg=48 15.7t/s  ttft=23.6s  end=stop  hit=21.6%  pcie=0.0%  ssd=11.0%
+[server] s1 done  pp=181/0c 6.2s  tg=55 21.4t/s  ttft=6.6s  end=stop  hit=40.6%  pcie=0.0%  ssd=8.1%
+[server] s1 done  pp=85/0c 4.3s  tg=22 20.5t/s  ttft=4.5s  end=stop  hit=41.5%  pcie=0.0%  ssd=7.8%
+server-3.log
+[server] warning: 7364 experts on SSD (24.3 GiB) · free 24.3 GiB RAM, or --gpu 0,1 --gpu-mode peer
+[server] loaded   28.7GiB 10.8s  cuda0=4.2GiB ram=24.5GiB
+[server] s1 done  pp=28/0c 2.0s  tg=34 15.4t/s  ttft=2.7s  end=stop  hit=43.2%  pcie=0.0%  ssd=12.4%
+[server] s1 done  pp=35/0c 1.3s  tg=144 27.4t/s  ttft=1.3s  end=stop  hit=59.0%  pcie=0.0%  ssd=4.3%
+[server] s1 done  pp=38/0c 1.4s  tg=356 40.6t/s  ttft=1.5s  end=stop  hit=62.2%  pcie=0.0%  ssd=2.7%
+[server] s1 done  pp=36/0c 2.2s  tg=234 21.5t/s  ttft=2.3s  end=stop  hit=52.3%  pcie=0.0%  ssd=3.3%
+[server] s1 done  pp=1326/0c 17.0s 78t/s  tg=48 12.1t/s  ttft=17.1s  end=stop  hit=10.1%  pcie=0.0%  ssd=13.2%
+[server] s1 done  pp=181/0c 6.9s  tg=47 19.9t/s  ttft=7.4s  end=stop  hit=44.9%  pcie=0.0%  ssd=9.0%
+[server] s1 done  pp=85/0c 4.3s  tg=22 21.9t/s  ttft=4.5s  end=stop  hit=34.5%  pcie=0.0%  ssd=7.6%
+vector 0 grouped rel-L2 0.0046284
+vector 0 mma rel-L2 0.0039122
+vector 1 grouped rel-L2 0.0066088
+vector 1 mma rel-L2 0.0084849
+vector 2 grouped rel-L2 0.0063414
+vector 2 mma rel-L2 0.0093308
+0 resident: grouped 9.05 us, mma 11.51 us
+1 resident: grouped 15.40 us, mma 16.42 us
+4 resident: grouped 28.54 us, mma 22.46 us
+6 resident: grouped 37.54 us, mma 27.24 us
+10 resident: grouped 56.19 us, mma 40.82 us
+pass 0 mode current
+load loaded 12.04 56, 1270
+pass 1 mode candidate
+load loaded 12.45 100, 1270
+pass 2 mode candidate
+load loaded 12.6 100, 1270
+pass 3 mode current
+load loaded 12.49 0, 1270
+12-22 21:41:26 mistral5: single-row NVFP4 MMA enabled
+12-22 21:41:59 basalt mistral5: NVFP4 two-term expert prefill, chunk=1536
+12-22 21:42:55 mistral5: single-row NVFP4 MMA enabled
+12-22 21:43:30 basalt mistral5: NVFP4 two-term expert prefill, chunk=1536
+12-22 21:44:25 mistral5: single-row NVFP4 MMA enabled
+12-22 21:44:58 basalt mistral5: NVFP4 two-term expert prefill, chunk=1536
+12-22 21:45:53 mistral5: single-row NVFP4 MMA enabled
+12-22 21:46:26 basalt mistral5: NVFP4 two-term expert prefill, chunk=1536
+server-0.log
+[server] warning: 7364 experts on SSD (24.3 GiB) · free 24.3 GiB RAM, or --gpu 0,1 --gpu-mode peer
+[server] loaded   28.7GiB 9.9s  cuda0=4.2GiB ram=24.5GiB
+[server] s1 done  pp=28/0c 2.0s  tg=34 15.4t/s  ttft=2.7s  end=stop  hit=43.2%  pcie=0.0%  ssd=12.4%
+[server] s1 done  pp=35/0c 1.3s  tg=144 27.5t/s  ttft=1.3s  end=stop  hit=59.2%  pcie=0.0%  ssd=4.3%
+[server] s1 done  pp=38/0c 1.3s  tg=356 40.7t/s  ttft=1.5s  end=stop  hit=62.5%  pcie=0.0%  ssd=2.7%
+[server] s1 done  pp=36/0c 2.2s  tg=234 22.0t/s  ttft=2.3s  end=stop  hit=52.1%  pcie=0.0%  ssd=3.3%
+[server] s1 done  pp=1326/0c 17.0s 78t/s  tg=48 12.0t/s  ttft=17.0s  end=stop  hit=10.3%  pcie=0.0%  ssd=13.2%
+[server] s1 done  pp=181/0c 6.9s  tg=55 20.8t/s  ttft=7.3s  end=stop  hit=45.3%  pcie=0.0%  ssd=8.1%
+[server] s1 done  pp=85/0c 4.3s  tg=22 20.8t/s  ttft=4.4s  end=stop  hit=36.3%  pcie=0.0%  ssd=7.7%
+server-1.log
+[server] warning: 7364 experts on SSD (24.3 GiB) · free 24.3 GiB RAM, or --gpu 0,1 --gpu-mode peer
+[server] loaded   28.7GiB 10.3s  cuda0=4.2GiB ram=24.5GiB
+[server] s1 done  pp=28/0c 2.0s  tg=34 15.7t/s  ttft=2.7s  end=stop  hit=43.2%  pcie=0.0%  ssd=12.4%
+[server] s1 done  pp=35/0c 1.3s  tg=144 27.8t/s  ttft=1.3s  end=stop  hit=59.0%  pcie=0.0%  ssd=4.3%
+[server] s1 done  pp=38/0c 1.3s  tg=458 45.1t/s  ttft=1.5s  end=stop  hit=81.1%  pcie=0.0%  ssd=0.9%
+[server] s1 done  pp=36/0c 2.3s  tg=234 21.4t/s  ttft=2.4s  end=stop  hit=34.7%  pcie=0.0%  ssd=3.3%
+[server] s1 done  pp=1326/0c 16.9s 78t/s  tg=48 12.6t/s  ttft=17.0s  end=stop  hit=35.6%  pcie=0.0%  ssd=13.3%
+[server] s1 done  pp=181/0c 6.6s  tg=55 21.6t/s  ttft=7.0s  end=stop  hit=45.9%  pcie=0.0%  ssd=8.1%
+[server] s1 done  pp=85/0c 4.2s  tg=22 21.2t/s  ttft=4.4s  end=stop  hit=42.1%  pcie=0.0%  ssd=7.8%
+server-2.log
+[server] warning: 7364 experts on SSD (24.3 GiB) · free 24.3 GiB RAM, or --gpu 0,1 --gpu-mode peer
+[server] loaded   28.7GiB 10.4s  cuda0=4.2GiB ram=24.5GiB
+[server] s1 done  pp=28/0c 2.0s  tg=34 15.7t/s  ttft=2.7s  end=stop  hit=43.2%  pcie=0.0%  ssd=12.4%
+[server] s1 done  pp=35/0c 1.3s  tg=144 27.5t/s  ttft=1.3s  end=stop  hit=59.0%  pcie=0.0%  ssd=4.3%
+[server] s1 done  pp=38/0c 1.3s  tg=356 42.1t/s  ttft=1.5s  end=stop  hit=62.5%  pcie=0.0%  ssd=2.7%
+[server] s1 done  pp=36/0c 2.2s  tg=234 22.4t/s  ttft=2.3s  end=stop  hit=52.2%  pcie=0.0%  ssd=3.3%
+[server] s1 done  pp=1326/0c 16.8s 79t/s  tg=48 12.2t/s  ttft=16.9s  end=stop  hit=10.6%  pcie=0.0%  ssd=13.2%
+[server] s1 done  pp=181/0c 6.9s  tg=55 21.2t/s  ttft=7.3s  end=stop  hit=45.3%  pcie=0.0%  ssd=8.3%
+[server] s1 done  pp=85/0c 4.3s  tg=22 22.0t/s  ttft=4.5s  end=stop  hit=36.6%  pcie=0.0%  ssd=7.8%
+server-3.log
+[server] warning: 7364 experts on SSD (24.3 GiB) · free 24.3 GiB RAM, or --gpu 0,1 --gpu-mode peer
+[server] loaded   28.7GiB 10.3s  cuda0=4.2GiB ram=24.5GiB
+[server] s1 done  pp=28/0c 2.0s  tg=34 15.3t/s  ttft=2.7s  end=stop  hit=43.2%  pcie=0.0%  ssd=12.4%
+[server] s1 done  pp=35/0c 1.3s  tg=144 27.4t/s  ttft=1.3s  end=stop  hit=59.0%  pcie=0.0%  ssd=4.3%
+[server] s1 done  pp=38/0c 1.4s  tg=320 39.4t/s  ttft=1.5s  end=stop  hit=59.2%  pcie=0.0%  ssd=2.8%
+[server] s1 done  pp=36/0c 2.2s  tg=242 22.1t/s  ttft=2.3s  end=stop  hit=49.0%  pcie=0.0%  ssd=3.2%
+[server] s1 done  pp=1326/0c 17.0s 78t/s  tg=48 12.0t/s  ttft=17.0s  end=stop  hit=8.9%  pcie=0.0%  ssd=13.2%
+[server] s1 done  pp=181/0c 6.9s  tg=55 20.9t/s  ttft=7.4s  end=stop  hit=46.2%  pcie=0.0%  ssd=8.2%
+[server] s1 done  pp=85/0c 4.3s  tg=22 21.3t/s  ttft=4.5s  end=stop  hit=36.7%  pcie=0.0%  ssd=7.7%

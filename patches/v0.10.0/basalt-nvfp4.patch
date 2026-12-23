@@ -1,0 +1,251 @@
+--- a/tools/convert/checkpoint_mistral5.py
++++ b/tools/convert/checkpoint_mistral5.py
+@@ -1,9 +1,9 @@
+-"""A mistral5 pack (Mistral 5 Nano: GDP linear attention, SDSA sparse MQA, wide residual, shortcut latent MXFP4 MoE,
++"""A mistral5 pack (Mistral 5 Nano: GDP linear attention, SDSA sparse MQA, wide residual, shortcut latent NVFP4 MoE,
+ an MTP block and a Pixtral vision tower) straight from Mistral's consolidated release (`consolidated-*.safetensors`,
+ `params.json`, `tekken.json`), for tools/convert/convert.py.
+ 
+   experts             per MoE layer (and the MTP block's, last), n_expert blobs of [w1 (up) | w2 (down)] packed
+-                      bit-exact as ggml MXFP4 (type 39) from the release's E2M1 nibbles and UE8M0 scales
++                      bit-exact as ggml NVFP4 (type 40) from the release's E2M1 nibbles and E4M3 scales and FP32 multipliers
+   experts.layout      one `layer 39 39 offset blob_bytes` line per expert layer (the MTP block's is layer n_moe)
+   gguf                every other tensor under Basalt's mistral5 names:
+                         - projections the release stores with block-32 power-of-two scales (SDSA, shared experts,
+@@ -35,7 +35,8 @@
+ 
+ import checkpoint as C
+ import model_sections as S
+-from checkpoint_experts import mxfp4_rows
++import struct
++from checkpoint_experts import nvfp4_rows
+ from fp8_fp4_codecs import _e4m3_f32_into
+ 
+ HERE = pathlib.Path(__file__).resolve().parent
+@@ -43,8 +44,8 @@
+ from model_file import TENSOR_ALIGN, Stream  # noqa: E402
+ 
+ ARCH = "mistral5"
+-MXFP4, MXFP8 = 39, 46
+-TYPE_ID = {"F32": 0, "BF16": 30, "MXFP4": 39, "MXFP8": 46}
++NVFP4, MXFP8 = 40, 46
++TYPE_ID = {"F32": 0, "BF16": 30, "NVFP4": 40, "MXFP8": 46}
+ EXPERTS_PER_JOB = 16
+ ROWS_PER_JOB = 2048
+ N_SPECIAL = 1000
+@@ -376,12 +377,17 @@
+     if kind == "experts":
+         out = []
+         for label, spec in args[1]:
+-            for (wp, woff), (sp, soff), rows, cols in spec:
++            multipliers = []
++            for (wp, woff), (sp, soff), (gp, goff), rows, cols in spec:
+                 codes = np.frombuffer(_pread(wp, woff, rows * cols // 2), np.uint8).reshape(rows, cols // 2)
+-                scales = np.frombuffer(_pread(sp, soff, rows * cols // 32), np.uint8).reshape(rows, cols // 32)
+-                if (scales == 255).any():
+-                    return f"{label}: an E8M0 scale is NaN (0xFF)"
+-                out.append(mxfp4_rows(codes, scales).tobytes())
++                scales = np.frombuffer(_pread(sp, soff, rows * cols // 16), np.uint8).reshape(rows, cols // 16)
++                factor = struct.unpack("<f", _pread(gp, goff, 4))[0]
++                if not (0 < factor < float("inf")) or scales.max() >= 127:
++                    return f"{label}: invalid NVFP4 scale"
++                multipliers.append(factor)
++                out.append(nvfp4_rows(codes, scales).tobytes())
++            up, down = multipliers
++            out.append(struct.pack("<4f", up, up, down, 0.0))
+         return b"".join(out)
+     if kind == "mx":
+         _, (wp, woff, _, wshape, _), sc, r0, r1, cols = args
+@@ -399,21 +405,25 @@
+ 
+ 
+ class Experts:
+-    """The `experts` section: per MoE layer (the MTP block's last) n_expert blobs of [w1 | w2] in ggml MXFP4."""
++    """The `experts` section: per MoE layer (the MTP block's last) n_expert blobs of [w1 | w2] in ggml NVFP4."""
+ 
+     def __init__(self, ck: Checkpoint, g: Geometry):
+         self.ck, self.g = ck, g
+-        self.up_row = g.latent // 32 * 17
+-        self.d_row = g.ff_exp // 32 * 17
+-        self.blob_bytes = g.ff_exp * self.up_row + g.latent * self.d_row
++        q = ck.params["quantization"]
++        if (q.get("routed_experts_qformat"), q.get("routed_experts_block_size_in"), q.get("routed_experts_global_scale_format")) != ("nvfp4",16,"float32_multiplier"):
++            raise S.ConvertError("expected sojufx NVFP4 with FP32 multiplier")
++        self.up_row = g.latent // 64 * 36
++        self.d_row = g.ff_exp // 64 * 36
++        self.blob_bytes = g.ff_exp * self.up_row + g.latent * self.d_row + 16
+         self.prefixes = [f"layers.{i}." for i in g.moe] + (["mtp_layers.0."] if g.mtp else [])
+         self.layers = []
+         off = 0
+         for li, p in enumerate(self.prefixes):
+-            for e in (0, g.n_expert - 1):
++            for e in range(g.n_expert):
+                 for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
+                     ck.need(f"{p}experts.{e}.{role}.weight", "U8", [rows, cols // 2])
+-                    ck.need(f"{p}experts.{e}.{role}.weight_scale", "U8", [rows, cols // 32])
++                    ck.need(f"{p}experts.{e}.{role}.weight_scale", "F8_E4M3", [rows, cols // 16])
++                    ck.need(f"{p}experts.{e}.{role}.weight_scale_2", "F32", [1])
+             self.layers.append((li, off, self.blob_bytes))
+             off += self.blob_bytes * g.n_expert
+         self.total = off
+@@ -421,7 +431,7 @@
+     def layout_text(self) -> bytes:
+         head = (f"# experts v6: layer gu_type d_type offset blob_bytes (n_expert {self.g.n_expert}, total {self.total}; "
+                 f"blob [up | down], no gate)\n")
+-        return (head + "".join(f"{l} {MXFP4} {MXFP4} {o} {b}\n" for l, o, b in self.layers)).encode()
++        return (head + "".join(f"{l} {NVFP4} {NVFP4} {o} {b}\n" for l, o, b in self.layers)).encode()
+ 
+     def jobs(self):
+         g = self.g
+@@ -433,7 +443,8 @@
+                     for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
+                         wp, woff, _, _, _ = self.ck.t[f"{p}experts.{e}.{role}.weight"]
+                         sp, soff, _, _, _ = self.ck.t[f"{p}experts.{e}.{role}.weight_scale"]
+-                        spec.append(((wp, woff), (sp, soff), rows, cols))
++                        gp, goff, _, _, _ = self.ck.t[f"{p}experts.{e}.{role}.weight_scale_2"]
++                        spec.append(((wp, woff), (sp, soff), (gp, goff), rows, cols))
+                     batch.append((f"{p}expert {e}", spec))
+                 yield ("experts", batch)
+ 
+@@ -553,7 +564,7 @@
+         A + "activation_clamp": C.f32(prm["squared_relu_tanh_clamp_scale"]),
+         A + "nextn_predict_layers": int(g.mtp.get("n_layers", 0)) if g.mtp else 0,
+         A + "nextn_depth": int(g.mtp.get("depth", 0)) if g.mtp else 0,
+-        "general.file_type": MXFP4,
++        "general.file_type": NVFP4,
+         "general.quantization_version": 2,
+     })
+     if vision:
+@@ -586,7 +597,7 @@
+         g = Geometry(ck.params)
+         plan = Plan(ck, g, vision)
+         experts = Experts(ck, g)
+-        name = a.name or "Mistral-5-Nano-Preview MXFP4"
++        name = a.name or "Mistral-5-Nano-Preview NVFP4"
+         kv = model_kv(ck, g, name, vision)
+     except S.ConvertError as e:
+         die(str(e))
+@@ -644,7 +655,7 @@
+                     "dir": pathlib.Path(a.checkpoint).name,
+                     "params_sha256": hashlib.sha256((ck.dir / "params.json").read_bytes()).hexdigest(),
+                     "tekken_sha256": hashlib.sha256((ck.dir / "tekken.json").read_bytes()).hexdigest(),
+-                    "experts_mxfp4": "w1 / w2 E2M1 nibbles + UE8M0 scales repacked bit-exact to ggml MXFP4 (type 39)",
++                    "experts_nvfp4": "w1 / w2 E2M1 nibbles + E4M3 block-16 scales and FP32 multipliers packed as ggml NVFP4 (type 40)",
+                     "mxfp8_release": "BF16 rounded once to E4M3 under the release's power-of-two block-32 scales",
+                     "mxfp8_own": "BF16 rounded once to E4M3 under the smallest power-of-two block-32 scale",
+                 },
+--- a/src/models/mistral5/experts.cpp
++++ b/src/models/mistral5/experts.cpp
+@@ -337,7 +337,7 @@
+     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
+     p.on_card.assign(tab_n, 0);
+     p.on_peer.assign(tab_n, 0);
+-    p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
++    p.layout = kernels::native_expert_layout(40, 40, g.n_latent, g.n_ff_exp);
+     kernels::native_expert_gateless(p.layout, g.clamp);
+     p.blob.assign(tab_n, nullptr);
+     p.jobs.resize((size_t) p.pairs);
+--- a/src/models/mistral5/peer_direct.cpp
++++ b/src/models/mistral5/peer_direct.cpp
+@@ -330,7 +330,7 @@
+     }
+     const size_t tab_n = (size_t) p.n_moe * p.E;
+     const size_t q8 = (size_t) kPeerRows * (size_t) (p.LT / 32) * 36;
+-    p.L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
++    p.L = bk::native_expert_layout(40, 40, g.n_latent, g.n_ff_exp);
+     bk::native_expert_gateless(p.L, g.clamp);
+     // the main card's words and rows
+     bool ok = cudaHostAlloc((void**) &p.lost_h, sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+--- a/src/models/mistral5/session.cpp
++++ b/src/models/mistral5/session.cpp
+@@ -63,7 +63,7 @@
+     w.ex_dst = (int32_t*) a((size_t) P * 4);
+     w.ex_tok = (int32_t*) a((size_t) P * 4);
+     {
+-        bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
++        bk::NativeExpertLayout L = bk::native_expert_layout(40, 40, g.n_latent, g.n_ff_exp);
+         bk::native_expert_gateless(L, g.clamp);
+         w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
+     }
+--- a/src/models/mistral5/session_forward.cpp
++++ b/src/models/mistral5/session_forward.cpp
+@@ -297,7 +297,7 @@
+     TierExperts& ex = *m_.experts();
+     bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
+     bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+-    bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
++    bk::NativeExpertLayout L = bk::native_expert_layout(40, 40, LT, g_.n_ff_exp);
+     bk::native_expert_gateless(L, g_.clamp);
+     const int pairs = rows * k;
+     bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
+--- a/src/models/mistral5/pack.cpp
++++ b/src/models/mistral5/pack.cpp
+@@ -11,7 +11,7 @@
+ using core::Json;
+ using namespace basalt::model::pack_json;
+ 
+-constexpr int kTypeMxfp4 = 39;
++constexpr int kTypeNvfp4 = 40;
+ 
+ }  // namespace
+ 
+@@ -152,8 +152,8 @@
+         std::istringstream ls(line);
+         long long l, gu, dt;
+         unsigned long long off, by;
+-        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != kTypeMxfp4 ||
+-            dt != kTypeMxfp4) {
++        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != kTypeNvfp4 ||
++            dt != kTypeNvfp4) {
+             err = "experts.layout: bad line '" + line + "'";
+             return false;
+         }
+--- a/src/models/mistral5/model.cpp
++++ b/src/models/mistral5/model.cpp
+@@ -375,8 +375,8 @@
+                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
+     }
+     for (const ExpertLayer& el : pack_.experts)
+-        if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
+-            return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
++        if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 64) * 36 + (uint64_t) g.n_latent * (g.n_ff_exp / 64) * 36 + 16)
++            return fail("experts.layout: a blob is not an NVFP4 [up | down] expert of the geometry");
+ 
+     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
+     if (req.vision) {
+@@ -420,7 +420,7 @@
+     uint64_t on_card = 0;
+     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
+     const int layers = (int) pack_.experts.size();
+-    basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (MXFP4) %.2f GiB on the cards (%lld of %d a layer), "
++    basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (NVFP4) %.2f GiB on the cards (%lld of %d a layer), "
+                       "%.2f GiB in RAM, embedding %.2f GiB in %s; context %lld, %s KV%s",
+                       (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
+                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
+--- a/src/models/mistral5/session_prompt.cpp
++++ b/src/models/mistral5/session_prompt.cpp
+@@ -115,8 +115,8 @@
+ // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
+ // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
+ int Session::chunk_from() const {
+-    constexpr int kCopiedFrom = 320;
+-    return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
++    // NVFP4-only experiment. Bulk prefill would interpret the scales as MXFP4.
++    return 0x7fffffff;
+ }
+ 
+ // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
+--- a/src/kernels/cpu/native_expert.cpp
++++ b/src/kernels/cpu/native_expert.cpp
+@@ -384,7 +384,10 @@
+         u.down_off = f.up_off;
+         u.n_ff = u.n_ffk = f.n_embd;
+         u.n_embd = f.n_ff;
+-        u.tail = 0;
++        // The up projection uses the down dot helper. Point its scale
++        // at the up slot, four bytes before the normal down multiplier.
++        if (u.d_type == GGML_TYPE_NVFP4) u.bytes -= sizeof(float);
++        else u.tail = 0;
+         native_down_rows(u, blob, act, nt, ff, r0, r1);
+         const float c = f.relu2_cap;
+         for (int t = 0; t < nt; ++t)
