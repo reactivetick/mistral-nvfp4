@@ -1,0 +1,493 @@
+--- a/include/basalt/core/expert_tier.hpp
++++ b/include/basalt/core/expert_tier.hpp
+@@ -374,6 +374,7 @@
+     const std::vector<int32_t>& residency_table() const { return res_; }
+     const std::vector<int32_t>& ram_table() const { return ram_idx_; }
+     bool tier_failed() const { return tier_failed_; }
++    bool reads_open() const { return reads_.is_open(); }
+     bool peer_compact() const { return peer_compact_; }
+     /// The first second card's share of a prompt chunk's experts; null without a second card.
+     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
+--- a/src/models/mistral5/experts.cpp
++++ b/src/models/mistral5/experts.cpp
+@@ -1,5 +1,6 @@
+ // src/models/mistral5/experts.cpp - see experts.hpp.
+ #include "models/mistral5/experts.hpp"
++#include "models/mistral5/experts_learn.hpp"
+ 
+ #include "basalt/core/window_sync.hpp"
+ #include "basalt/kernels/cpu/native_expert.hpp"
+@@ -249,6 +250,10 @@
+ 
+     // The copies the window before carried land and the tables take them.
+     bool ready(cudaStream_t stream, std::string& err, bool window = false) {
++        if (tier->reads_open() && !tier->await_reads(err)) {
++            fail(err);
++            return false;
++        }
+         tier->settle();
+         if (window && tables && unchanged()) return true;   // the tables are what the last rebuild left
+         return place(stream, err);
+@@ -277,8 +282,10 @@
+     }
+ 
+     // The pending window's choices through the tier's lookups and promotions (their copies wait for the next window's
+-    // merges, issue_copies).
+-    bool learn(std::string& err) {
++    // merges, issue_copies). With file-backed refills (`reads_open`), each layer fences on its merge group before
++    // lookup() can overwrite a victim RAM slot in place, and the final async read finishes before returning so
++    // promotions never copy from an unfinished or failed read.
++    bool learn(std::string& err, bool wait_merge) {
+         if (log_rows <= 0) return true;
+         // Consecutive prompt windows need not sync between launches. Wait only for the preceding read-back.
+         if (const cudaError_t ce = core::window_sync::host_sync(log_done); ce != cudaSuccess) {
+@@ -286,24 +293,42 @@
+             return false;
+         }
+         const int n = log_rows * k;
++        const bool refill = tier->reads_open();
+         tier->begin_token(log_rows);
+-        for (int l = 0; l < learn_layers; ++l) {   // the MTP block's experts move with the main layers' only
+-            const int32_t* ids = h_log + (size_t) l * pairs;
+-            int nu = 0;
+-            for (int i = 0; i < n; ++i) {
+-                const int32_t e = ids[i];
+-                if (e < 0) continue;
+-                bool seen = false;
+-                for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
+-                if (!seen) uniq[nu++] = e;
+-            }
+-            if (nu == 0) continue;
+-            tier->stamps_of(l, uniq.data(), nu, before.data());
+-            core::ExpertTier::Lookup lk;
+-            if (!tier->lookup(l, uniq.data(), nu, lk, err)) return false;
+-            tier->promote(l, lk);
+-            tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
+-        }
++        int nu = 0;
++        const int32_t* ids = nullptr;
++        const size_t stride = pairs;
++        const bool ok = learn_layers_ordered(
++            learn_layers, /*layers_per_event=*/1, refill, wait_merge,
++            [&](int l) {
++                ids = h_log + (size_t) l * stride;
++                nu = 0;
++                for (int i = 0; i < n; ++i) {
++                    const int32_t e = ids[i];
++                    if (e < 0) continue;
++                    bool seen = false;
++                    for (int j = 0; j < nu && !seen; ++j) seen = uniq[(size_t) j] == e;
++                    if (!seen) uniq[(size_t) nu++] = e;
++                }
++                return nu > 0;
++            },
++            [&](int group, std::string& e) {
++                if (const cudaError_t ce = core::window_sync::host_sync(done_ev[(size_t) group]); ce != cudaSuccess) {
++                    e = std::string("merge fence: ") + cudaGetErrorString(ce);
++                    return false;
++                }
++                return true;
++            },
++            [&](int l, std::string& e) {
++                tier->stamps_of(l, uniq.data(), nu, before.data());
++                core::ExpertTier::Lookup lk;
++                if (!tier->lookup(l, uniq.data(), nu, lk, e)) return false;
++                tier->promote(l, lk);
++                tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
++                return true;
++            },
++            [&](std::string& e) { return tier->await_reads(e); }, err);
++        if (!ok) return false;
+         log_rows = 0;
+         return true;
+     }
+@@ -452,10 +477,12 @@
+ 
+ void TierExperts::issue_copies() {
+     Impl& p = *impl_;
+-    if (!p.off) return;
+-    // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
+-    if (std::string err; !p.learn(err)) p.fail(err);
+-    for (int l = 0; l < p.n_layers; ++l) p.tier->issue_after(l, p.done_ev[(size_t) l]);
++    if (std::string ignored; !p.off || failed(ignored)) return;
++    learn_and_issue_ordered(
++        p.learn_layers, /*layers_per_event=*/1,
++        [&](std::string& err) { return p.learn(err, /*wait_merge=*/true); },
++        [&](int l, int group) { p.tier->issue_after(l, p.done_ev[(size_t) group]); },
++        [&](const std::string& err) { p.fail(err); });
+ }
+ 
+ void TierExperts::end_window(int rows, cudaStream_t stream) {
+@@ -486,7 +513,19 @@
+     Impl& p = *impl_;
+     if (!p.off) return true;
+     if (failed(err)) return false;
+-    return p.ready(stream, err) && p.learn(err);
++    if (p.tier->reads_open()) {
++        if (!p.learn(err, /*wait_merge=*/false)) {
++            p.fail(err);
++            return false;
++        }
++        return p.ready(stream, err);
++    }
++    if (!p.ready(stream, err)) return false;
++    if (!p.learn(err, /*wait_merge=*/false)) {
++        p.fail(err);
++        return false;
++    }
++    return true;
+ }
+ 
+ bool TierExperts::failed(std::string& err) const {
+--- /dev/null
++++ b/src/models/mistral5/experts_learn.hpp
+@@ -0,0 +1,47 @@
++// src/models/mistral5/experts_learn.hpp - layer-by-layer learn, refill fence and promotion-drain ordering for TierExperts.
++//
++// Factored out of experts.cpp so CPU tests can pin merge-event fencing, final async-read completion and failure
++// handling (including a failed last-layer read before promotions drain) without a CUDA device.
++#pragma once
++
++#include <string>
++
++namespace basalt::models::mistral5 {
++
++// Runs the pending window's per-layer lookups/promotions. When file-backed refills are active (`refill`), each layer
++// with choices waits for its merge group (`wait_merge`) before lookup() can overwrite a victim RAM slot in place, and
++// any trailing async file read completes (`await_reads`) before returning.
++template <class HasLayer, class SyncMerge, class LearnLayer, class AwaitReads>
++bool learn_layers_ordered(int learn_layers, int layers_per_event, bool refill, bool wait_merge, HasLayer&& has_layer,
++                          SyncMerge&& sync_merge, LearnLayer&& learn_layer, AwaitReads&& await_reads, std::string& err) {
++    int synced_group = -1;
++    for (int l = 0; l < learn_layers; ++l) {
++        if (!has_layer(l)) continue;
++        if (refill && wait_merge) {
++            const int group = l / layers_per_event;
++            if (group != synced_group) {
++                if (!sync_merge(group, err)) return false;
++                synced_group = group;
++            }
++        }
++        if (!learn_layer(l, err)) return false;
++    }
++    if (refill && !await_reads(err)) return false;
++    return true;
++}
++
++// Runs `learn_fn` (which awaits all file-backed reads when active) and drains queued promotions via `issue_after` only
++// if it succeeds. Any failure latches via `fail_fn` and skips draining promotions.
++template <class LearnFn, class IssueAfterFn, class FailFn>
++bool learn_and_issue_ordered(int learn_layers, int layers_per_event, LearnFn&& learn_fn, IssueAfterFn&& issue_after,
++                             FailFn&& fail_fn) {
++    std::string err;
++    if (!learn_fn(err)) {
++        fail_fn(err);
++        return false;
++    }
++    for (int l = 0; l < learn_layers; ++l) issue_after(l, l / layers_per_event);
++    return true;
++}
++
++}  // namespace basalt::models::mistral5
+--- /dev/null
++++ b/src/models/mistral5/experts_learn_test.cpp
+@@ -0,0 +1,286 @@
++// src/models/mistral5/experts_learn_test.cpp - TierExperts learn/refill/drain ordering (CPU only):
++// pins per-group merge fencing under file-backed refills, final async-read completion before draining promotions,
++// and that a failed last-layer read (or earlier read / merge fence failure) latches the error without draining
++// queued promotions.
++#include "models/mistral5/experts_learn.hpp"
++
++#include <cstdio>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace {
++using basalt::models::mistral5::learn_and_issue_ordered;
++using basalt::models::mistral5::learn_layers_ordered;
++
++int g_fail = 0;
++void check(bool ok, const char* what) {
++    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
++    if (!ok) ++g_fail;
++}
++
++struct Trace {
++    std::vector<std::string> events;
++    std::vector<std::pair<int, int>> issued;
++    std::string failed_err;
++    int fail_calls = 0;
++    int await_calls = 0;
++    int sync_calls = 0;
++    int queued_promotions = 0;
++};
++
++// 1. Overlapped refill happy path with both per-layer events (layers_per_event=1) and grouped events (layers_per_event=4):
++// each group fences once before its first active layer's lookup, empty layers skip the fence, and await_reads completes
++// after the last active layer and strictly before any promotion drains via issue_after.
++void test_overlapped_happy_path(int layers_per_event) {
++    constexpr int kLayers = 6;
++    Trace tr;
++    bool read_in_flight = false;
++    const bool ok = learn_and_issue_ordered(
++        kLayers, layers_per_event,
++        [&](std::string& err) {
++            return learn_layers_ordered(
++                kLayers, layers_per_event, /*refill=*/true, /*wait_merge=*/true,
++                [](int l) { return l != 2; },   // layer 2 has no choices
++                [&](int group, std::string&) {
++                    ++tr.sync_calls;
++                    tr.events.push_back("sync:" + std::to_string(group));
++                    return true;
++                },
++                [&](int l, std::string&) {
++                    if (read_in_flight) tr.events.push_back("await_prev:" + std::to_string(l));
++                    tr.events.push_back("learn:" + std::to_string(l));
++                    read_in_flight = true;
++                    ++tr.queued_promotions;
++                    return true;
++                },
++                [&](std::string&) {
++                    ++tr.await_calls;
++                    read_in_flight = false;
++                    tr.events.push_back("await_final");
++                    return true;
++                },
++                err);
++        },
++        [&](int l, int group) {
++            check(!read_in_flight, "issue_after never runs while a file read is still in flight");
++            tr.issued.emplace_back(l, group);
++            tr.events.push_back("issue:" + std::to_string(l));
++        },
++        [&](const std::string& e) {
++            ++tr.fail_calls;
++            tr.failed_err = e;
++        });
++
++    check(ok && tr.fail_calls == 0 && tr.await_calls == 1, "happy path completes with one final await_reads");
++    check(tr.issued.size() == (size_t) kLayers, "happy path drains promotions for every layer");
++    if (layers_per_event == 1) {
++        check(tr.sync_calls == 5, "per-layer events sync once per non-empty layer (5 of 6)");
++    } else {
++        check(tr.sync_calls == 2, "grouped events (4) sync once per non-empty group (groups 0 and 1)");
++    }
++    // Verify causal order: sync(g) < learn(l) < await_final < issue(0).
++    auto pos = [&](const std::string& tag) -> int {
++        for (size_t i = 0; i < tr.events.size(); ++i)
++            if (tr.events[i] == tag) return (int) i;
++        return -1;
++    };
++    const int p_await = pos("await_final");
++    const int p_issue0 = pos("issue:0");
++    check(p_await >= 0 && p_issue0 > p_await, "final await_reads lands before the first issue_after");
++    for (int l = 0; l < kLayers; ++l) {
++        if (l == 2) continue;
++        const int p_sync = pos("sync:" + std::to_string(l / layers_per_event));
++        const int p_learn = pos("learn:" + std::to_string(l));
++        check(p_sync >= 0 && p_sync < p_learn && p_learn < p_await,
++              "layer lookup runs after its merge group fence and before final await_reads");
++    }
++}
++
++// 2. Failed last-layer read before promotions are drained:
++// earlier layers and the last layer succeed in lookup() (starting the last layer's async read and queuing promotions),
++// then final await_reads() fails. The error must latch via fail_fn and zero issue_after calls may run.
++void test_failed_last_layer_read_blocks_drain() {
++    constexpr int kLayers = 4;
++    Trace tr;
++    const bool ok = learn_and_issue_ordered(
++        kLayers, /*layers_per_event=*/1,
++        [&](std::string& err) {
++            return learn_layers_ordered(
++                kLayers, 1, /*refill=*/true, /*wait_merge=*/true, [](int) { return true; },
++                [&](int, std::string&) {
++                    ++tr.sync_calls;
++                    return true;
++                },
++                [&](int l, std::string&) {
++                    tr.events.push_back("learn:" + std::to_string(l));
++                    ++tr.queued_promotions;   // including layer kLayers-1 queuing a promotion on its reading slot
++                    return true;
++                },
++                [&](std::string& e) {
++                    ++tr.await_calls;
++                    e = "cannot read an expert from the pack";
++                    return false;
++                },
++                err);
++        },
++        [&](int l, int group) { tr.issued.emplace_back(l, group); },
++        [&](const std::string& e) {
++            ++tr.fail_calls;
++            tr.failed_err = e;
++        });
++
++    check(!ok, "failed last-layer read fails learn_and_issue_ordered");
++    check(tr.queued_promotions == kLayers, "all layers including the last queued promotions before the final await");
++    check(tr.await_calls == 1, "final await_reads was called after the last layer");
++    check(tr.fail_calls == 1 && tr.failed_err == "cannot read an expert from the pack",
++          "failed last-layer read latches the read error");
++    check(tr.issued.empty(), "failed last-layer read drains zero promotions");
++}
++
++// 3. Failed mid-loop lookup (e.g. awaiting the previous layer's async read inside read_misses) stops immediately
++// and drains zero promotions.
++void test_failed_mid_loop_read_blocks_drain() {
++    constexpr int kLayers = 4;
++    Trace tr;
++    const bool ok = learn_and_issue_ordered(
++        kLayers, 1,
++        [&](std::string& err) {
++            return learn_layers_ordered(
++                kLayers, 1, /*refill=*/true, /*wait_merge=*/true, [](int) { return true; },
++                [](int, std::string&) { return true; },
++                [&](int l, std::string& e) {
++                    tr.events.push_back("learn:" + std::to_string(l));
++                    if (l == 2) {
++                        e = "cannot read an expert from the pack";
++                        return false;
++                    }
++                    ++tr.queued_promotions;
++                    return true;
++                },
++                [&](std::string&) {
++                    ++tr.await_calls;
++                    return true;
++                },
++                err);
++        },
++        [&](int l, int group) { tr.issued.emplace_back(l, group); },
++        [&](const std::string& e) {
++            ++tr.fail_calls;
++            tr.failed_err = e;
++        });
++
++    check(!ok && tr.events.size() == 3, "mid-loop read failure stops before layer 3");
++    check(tr.await_calls == 0, "mid-loop read failure returns without calling trailing await_reads");
++    check(tr.fail_calls == 1 && tr.failed_err == "cannot read an expert from the pack",
++          "mid-loop read failure latches the read error");
++    check(tr.issued.empty(), "mid-loop read failure drains zero promotions");
++}
++
++// 4. Failed merge fence stops before lookup() can overwrite any RAM slot in that group and drains zero promotions.
++void test_failed_merge_fence_blocks_drain() {
++    constexpr int kLayers = 4;
++    Trace tr;
++    const bool ok = learn_and_issue_ordered(
++        kLayers, 1,
++        [&](std::string& err) {
++            return learn_layers_ordered(
++                kLayers, 1, /*refill=*/true, /*wait_merge=*/true, [](int) { return true; },
++                [&](int group, std::string& e) {
++                    if (group == 1) {
++                        e = "merge fence: invalid event";
++                        return false;
++                    }
++                    return true;
++                },
++                [&](int l, std::string&) {
++                    tr.events.push_back("learn:" + std::to_string(l));
++                    return true;
++                },
++                [&](std::string&) {
++                    ++tr.await_calls;
++                    return true;
++                },
++                err);
++        },
++        [&](int l, int group) { tr.issued.emplace_back(l, group); },
++        [&](const std::string& e) {
++            ++tr.fail_calls;
++            tr.failed_err = e;
++        });
++
++    check(!ok && tr.events.size() == 1 && tr.events[0] == "learn:0",
++          "failed merge fence stops before running lookup on layer 1");
++    check(tr.fail_calls == 1 && tr.failed_err == "merge fence: invalid event", "failed merge fence latches error");
++    check(tr.issued.empty(), "failed merge fence drains zero promotions");
++}
++
++// 5. Non-refill path (all experts in GPU/RAM): zero merge fences and zero await_reads inside learn.
++void test_no_refill_skips_fences_and_await() {
++    constexpr int kLayers = 4;
++    Trace tr;
++    const bool ok = learn_and_issue_ordered(
++        kLayers, 4,
++        [&](std::string& err) {
++            return learn_layers_ordered(
++                kLayers, 4, /*refill=*/false, /*wait_merge=*/true, [](int) { return true; },
++                [&](int, std::string&) {
++                    ++tr.sync_calls;
++                    return true;
++                },
++                [&](int l, std::string&) {
++                    tr.events.push_back("learn:" + std::to_string(l));
++                    return true;
++                },
++                [&](std::string&) {
++                    ++tr.await_calls;
++                    return true;
++                },
++                err);
++        },
++        [&](int l, int group) { tr.issued.emplace_back(l, group); },
++        [&](const std::string& e) {
++            ++tr.fail_calls;
++            tr.failed_err = e;
++        });
++
++    check(ok && tr.sync_calls == 0 && tr.await_calls == 0, "non-refill path skips merge fences and await_reads");
++    check(tr.issued.size() == (size_t) kLayers && tr.fail_calls == 0, "non-refill path drains all layers");
++}
++
++// 6. prompt_begin path (wait_merge=false, refill=true): skips merge fences, awaits the final read, and fails cleanly
++// before ready()/settle() if the last-layer read fails.
++void test_prompt_begin_no_merge_fence_and_last_read_failure() {
++    constexpr int kLayers = 3;
++    int syncs = 0, awaits = 0;
++    std::string err;
++    const bool ok = learn_layers_ordered(
++        kLayers, 1, /*refill=*/true, /*wait_merge=*/false, [](int) { return true; },
++        [&](int, std::string&) {
++            ++syncs;
++            return true;
++        },
++        [](int, std::string&) { return true; },
++        [&](std::string& e) {
++            ++awaits;
++            e = "cannot read an expert from the pack";
++            return false;
++        },
++        err);
++    check(!ok && syncs == 0 && awaits == 1 && err == "cannot read an expert from the pack",
++          "prompt_begin path skips merge fences and surfaces failed last-layer read");
++}
++
++}  // namespace
++
++int main() {
++    test_overlapped_happy_path(/*layers_per_event=*/1);
++    test_overlapped_happy_path(/*layers_per_event=*/4);
++    test_failed_last_layer_read_blocks_drain();
++    test_failed_mid_loop_read_blocks_drain();
++    test_failed_merge_fence_blocks_drain();
++    test_no_refill_skips_fences_and_await();
++    test_prompt_begin_no_merge_fence_and_last_read_failure();
++    std::printf("mistral5_experts_learn_test: %s\n", g_fail ? "FAILED" : "ok");
++    return g_fail ? 1 : 0;
++}
+--- a/src/models/mistral5/mistral5.cmake
++++ b/src/models/mistral5/mistral5.cmake
+@@ -17,6 +17,10 @@
+   kernels_cpu prefill_fp4 prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
+ 
+ if(BUILD_TESTING)
++  add_executable(mistral5_experts_learn_test src/models/mistral5/experts_learn_test.cpp)
++  target_include_directories(mistral5_experts_learn_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
++  target_link_libraries(mistral5_experts_learn_test PRIVATE warnings)
++  basalt_cpu_test(NAME mistral5_experts_learn_test COMMAND mistral5_experts_learn_test)
+   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp)
+   target_include_directories(mistral5_kernels_parity PRIVATE ${_gpu_include_directories})
+   target_link_libraries(mistral5_kernels_parity PRIVATE mistral5_kernels kernels ${_gpu_runtime_target})
